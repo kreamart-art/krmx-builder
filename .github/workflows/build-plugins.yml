@@ -1,0 +1,113 @@
+# Builds SMPLR for Windows + Linux from the PRIVATE source repo
+# (kreamart-art/krmx-smplr) checked out with a read-only deploy key.
+# Runs here because Actions minutes are free on public repos.
+
+name: build-plugins
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Source ref (branch / tag / sha) of krmx-smplr"
+        required: false
+        default: "main"
+
+env:
+  VCPKG_BINARY_SOURCES: clear;x-gha,readwrite
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: kreamart-art/krmx-smplr
+          ssh-key: ${{ secrets.SRC_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+
+      - name: Expose Actions cache to vcpkg
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      # No -G: let CMake pick the newest installed Visual Studio.
+      - name: Configure (MSVC x64, Release)
+        shell: pwsh
+        run: >
+          cmake -B build
+          "-DCMAKE_TOOLCHAIN_FILE=$env:VCPKG_INSTALLATION_ROOT\scripts\buildsystems\vcpkg.cmake"
+          -DKRMX_COPY_AFTER_BUILD=OFF
+
+      - name: Build VST3
+        run: cmake --build build --config Release --target KrmxPlugin_VST3 --parallel
+
+      - name: Package (zip + NSIS setup)
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path CMakeLists.txt -Pattern 'project\(KRMX VERSION ([0-9.]+)').Matches[0].Groups[1].Value
+          "VERSION=$v" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Copy-Item -Recurse build/plugin/KrmxPlugin_artefacts/Release/VST3/SMPLR.vst3 installer/windows/SMPLR.vst3
+          Compress-Archive -Path installer/windows/SMPLR.vst3 -DestinationPath "SMPLR-$v-win.zip"
+          choco install nsis -y --no-progress
+          & "C:\Program Files (x86)\NSIS\makensis.exe" /DVERSION=$v installer\windows\smplr.nsi
+          Move-Item installer\windows\SMPLR-Setup.exe "SMPLR-$v-win-setup.exe"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smplr-windows
+          path: |
+            SMPLR-*-win.zip
+            SMPLR-*-win-setup.exe
+
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout private source
+        uses: actions/checkout@v4
+        with:
+          repository: kreamart-art/krmx-smplr
+          ssh-key: ${{ secrets.SRC_DEPLOY_KEY }}
+          ref: ${{ inputs.ref }}
+
+      - name: Expose Actions cache to vcpkg
+        uses: actions/github-script@v7
+        with:
+          script: |
+            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
+            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
+
+      - name: System deps (JUCE on Linux)
+        run: >
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends
+          ninja-build libasound2-dev libjack-jackd2-dev
+          libx11-dev libxcomposite-dev libxcursor-dev libxext-dev
+          libxinerama-dev libxrandr-dev libxrender-dev
+          libfreetype-dev libfontconfig1-dev
+
+      - name: Configure (Ninja, Release)
+        run: >
+          cmake -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_TOOLCHAIN_FILE=$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake
+          -DKRMX_COPY_AFTER_BUILD=OFF
+
+      - name: Build VST3
+        run: cmake --build build --target KrmxPlugin_VST3 --parallel
+
+      - name: Package tar.gz
+        run: |
+          V=$(grep -Eo 'project\(KRMX VERSION [0-9.]+' CMakeLists.txt | grep -Eo '[0-9.]+$')
+          echo "VERSION=$V" >> "$GITHUB_ENV"
+          mkdir -p pkg
+          cp -r build/plugin/KrmxPlugin_artefacts/Release/VST3/SMPLR.vst3 pkg/
+          cp installer/linux/install-smplr.sh pkg/install.sh
+          chmod +x pkg/install.sh
+          tar -czf "SMPLR-$V-linux-x86_64.tar.gz" -C pkg .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: smplr-linux
+          path: SMPLR-*-linux-x86_64.tar.gz
